@@ -37,9 +37,11 @@ export const TradeConfirmationModal: React.FC<TradeConfirmationModalProps> = ({
   const displayQty = editableQty;
   const displayOrderType = editableOrderType;
   const displayPrice = editablePrice;
+  const isUS = !/^\d+$/.test(intent.symbol);
 
-  // Calculate total price if LIMIT
-  const totalPrice = displayOrderType === 'LIMIT' ? displayQty * displayPrice : null;
+  // Calculate total price if LIMIT or MARKET estimation
+  const estUnitPrice = displayOrderType === 'LIMIT' ? displayPrice : (isUS ? 125 : 75000);
+  const totalPrice = displayQty * estUnitPrice;
 
   const handleExecute = () => {
     setIsLoading(true);
@@ -188,26 +190,26 @@ export const TradeConfirmationModal: React.FC<TradeConfirmationModalProps> = ({
                   <input
                     type="number"
                     value={editablePrice}
-                    step={500}
-                    onChange={(e) => setEditablePrice(parseInt(e.target.value) || 0)}
+                    step={isUS ? 1 : 500}
+                    onChange={(e) => setEditablePrice(parseFloat(e.target.value) || 0)}
                     className="w-24 text-right border border-slate-300 rounded font-bold px-1.5 py-0.5"
                   />
-                  <span className="text-slate-600 font-bold">원</span>
+                  <span className="text-slate-600 font-bold">{isUS ? 'USD' : '원'}</span>
                 </div>
               ) : (
                 <span className="font-bold text-slate-900">
-                  {displayPrice.toLocaleString()}원
+                  {isUS ? `$${displayPrice.toLocaleString()}` : `${displayPrice.toLocaleString()}원`}
                 </span>
               )}
             </div>
           )}
 
-          {/* Total Price if LIMIT */}
+          {/* Total Price */}
           {totalPrice !== null && (
             <div className="flex justify-between items-center pt-1 font-bold">
               <span className="text-slate-700">예상 주문금액</span>
-              <span className="text-slate-900 text-sm">
-                {totalPrice.toLocaleString()}원
+              <span className="text-orange-700 text-sm font-black">
+                {isUS ? `$${totalPrice.toLocaleString()}` : `${totalPrice.toLocaleString()}원`}
               </span>
             </div>
           )}

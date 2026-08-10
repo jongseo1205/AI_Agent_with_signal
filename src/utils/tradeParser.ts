@@ -2,7 +2,7 @@ export interface TradeIntent {
   intent: 'TRADE';
   symbol: string;
   companyName: string;
-  side: 'BUY' | 'SELL';
+  side: 'BUY' | 'SELL' | null;
   quantity: number | null;
   orderType: 'MARKET' | 'LIMIT' | null;
   limitPrice?: number | null;
@@ -36,32 +36,38 @@ export const AMBIGUOUS_STOCKS: Record<string, { name: string; ticker: string }[]
 };
 
 /**
- * Checks if a text input is an explicit trade execution command rather than an inquiry or opinion.
+ * Checks if a text input is an explicit trade execution command rather than an inquiry, analysis, or data exploration request.
  */
 export function isTradeIntentText(text: string): boolean {
   const clean = text.trim();
 
-  // Exclude general inquiries, opinions, questions
-  const inquiryKeywords = [
-    '전망', '분석', '의견', '살까', '매수할까', '매도할까',
-    '어때', '생각해', '추천', '이유', '목표가', '얼마야',
-    '사는 게', '팔아야', '좋을까', '괜찮을까', '가능할까'
+  // Non-trade keywords that indicate analysis, inquiry, data exploration, or event calendar
+  const nonTradeKeywords = [
+    '캘린더', '이벤트', '옵션', '결과', '동향', '사례', '컨센서스',
+    '추이', '비교', '가격', '분포', '실적', '보여줘', '알려줘', '설명',
+    '전망', '분석', '의견', '살까', '매수할까', '매도할까', '체인',
+    '어때', '생각해', '추천', '이유', '목표가', '얼마야', '후에는',
+    '사는 게', '팔아야', '좋을까', '괜찮을까', '가능할까', '상세히',
+    '비중', '지표', '동반매수', '흐름', '가능성', '역사'
   ];
 
-  for (const kw of inquiryKeywords) {
+  for (const kw of nonTradeKeywords) {
     if (clean.includes(kw)) {
       return false;
     }
   }
 
-  // Explicit execution keywords
-  const executionKeywords = [
-    '매수해줘', '사줘', '주문해줘', '매도해줘', '팔아줘',
-    '매수', '매도', '사자', '팔자', '매수하겠다', '매도하겠다'
+  // Explicit trade execution phrases
+  const explicitExecutionPatterns = [
+    /매수해줘/, /매도해줘/, /사줘/, /팔아줘/, /주문해줘/, /매수진행/, /매도진행/,
+    /(\d+)\s*주\s*(매수|매도|사|팔)/,
+    /(매수|매도)\s*(\d+)\s*주/,
+    /(전량)\s*(매수|매도|사|팔)/,
+    /시장가로\s*(매수|매도)/, /지정가로\s*(매수|매도)/,
+    /주문하기/
   ];
 
-  const hasExecutionKw = executionKeywords.some((kw) => clean.includes(kw));
-  return hasExecutionKw;
+  return explicitExecutionPatterns.some((pattern) => pattern.test(clean));
 }
 
 /**
@@ -73,7 +79,7 @@ export function parseTradeIntent(
   existingIntent?: TradeIntent | null
 ): {
   intent: TradeIntent | null;
-  needsClarification?: 'STOCK_AMBIGUOUS' | 'QTY_EXCEEDS_HOLDING' | 'MISSING_QTY' | 'MISSING_ORDER_TYPE';
+  needsClarification?: 'STOCK_AMBIGUOUS' | 'QTY_EXCEEDS_HOLDING' | 'MISSING_SIDE' | 'MISSING_QTY' | 'MISSING_ORDER_TYPE' | 'MISSING_PRICE';
   ambiguousOptions?: { name: string; ticker: string }[];
   holdingLimit?: number;
 } {
@@ -120,7 +126,7 @@ export function parseTradeIntent(
   if (!finalStock) return { intent: null };
 
   // 2. Identify Side (BUY vs SELL)
-  let side: 'BUY' | 'SELL' = existingIntent?.side || 'BUY';
+  let side: 'BUY' | 'SELL' | null = existingIntent?.side || null;
   if (clean.includes('매도') || clean.includes('팔아') || clean.includes('팔자')) {
     side = 'SELL';
   } else if (clean.includes('매수') || clean.includes('사줘') || clean.includes('사자') || clean.includes('구매')) {
@@ -170,28 +176,29 @@ export function parseTradeIntent(
     orderType = 'LIMIT';
   }
 
-  // Price extraction e.g. "7만원", "70,000원", "70000원"
+  // Price extraction e.g. "7만원", "70,000원", "70000원", "180달러", "180$"
   const priceMatch1 = clean.match(/(\d+)\s*만\s*원/);
   if (priceMatch1) {
     limitPrice = parseInt(priceMatch1[1], 10) * 10000;
     orderType = 'LIMIT';
   } else {
-    const priceMatch2 = clean.match(/([\d,]+)\s*원/);
+    const priceMatch2 = clean.match(/([\d,]+)\s*(원|달러|\$)/);
     if (priceMatch2) {
       const p = parseInt(priceMatch2[1].replace(/,/g, ''), 10);
-      if (!isNaN(p) && p > 100) {
+      if (!isNaN(p) && p > 0) {
         limitPrice = p;
         orderType = 'LIMIT';
       }
     }
   }
 
-  // Default order type to MARKET if not specified when quantity is given
-  if (quantity !== null && orderType === null) {
-    orderType = 'MARKET';
-  }
-
-  const isComplete = Boolean(finalStock && side && quantity !== null && orderType !== null);
+  const isComplete = Boolean(
+    finalStock &&
+    side !== null &&
+    quantity !== null &&
+    orderType !== null &&
+    (orderType !== 'LIMIT' || limitPrice !== null)
+  );
 
   const intentObj: TradeIntent = {
     intent: 'TRADE',
@@ -204,10 +211,31 @@ export function parseTradeIntent(
     isComplete,
   };
 
+  if (side === null) {
+    return {
+      intent: intentObj,
+      needsClarification: 'MISSING_SIDE',
+    };
+  }
+
   if (quantity === null) {
     return {
       intent: intentObj,
       needsClarification: 'MISSING_QTY',
+    };
+  }
+
+  if (orderType === null) {
+    return {
+      intent: intentObj,
+      needsClarification: 'MISSING_ORDER_TYPE',
+    };
+  }
+
+  if (orderType === 'LIMIT' && limitPrice === null) {
+    return {
+      intent: intentObj,
+      needsClarification: 'MISSING_PRICE',
     };
   }
 

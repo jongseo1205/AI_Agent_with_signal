@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { MarketEvent, MetricItem } from '../types';
 import { VisualizerDispatcher } from './charts/VisualizerDispatcher';
-import { Sparkles, Send, User, CheckCircle2, ArrowUpRight, ShoppingBag, Bell, Heart } from 'lucide-react';
+import { Sparkles, Send, User, CheckCircle2, ChevronDown, ChevronUp, AlertCircle } from 'lucide-react';
 import {
   TradeIntent,
   parseTradeIntent,
@@ -16,6 +16,38 @@ interface AgentViewProps {
   event: MarketEvent;
   onBack: () => void;
 }
+
+export type ConversationMode =
+  | 'ANALYSIS'
+  | 'FOLLOW_UP'
+  | 'DATA_ACTION'
+  | 'ACTION'
+  | 'TRADE';
+
+export interface TradeDraft {
+  companyName: string | null;
+  symbol: string | null;
+  side: 'BUY' | 'SELL' | null;
+  quantity: number | null;
+  orderType: 'MARKET' | 'LIMIT' | null;
+  price: number | null;
+}
+
+export type PendingTradeField =
+  | null
+  | 'symbol'
+  | 'side'
+  | 'quantity'
+  | 'orderType'
+  | 'price';
+
+export type QuestionTopic =
+  | 'EVENT_CALENDAR'
+  | 'OPTIONS'
+  | 'FUND_FLOW'
+  | 'PAST_CASE'
+  | 'PEER_COMPARE'
+  | 'GENERAL';
 
 interface UserMessageItem {
   id: string;
@@ -51,6 +83,7 @@ interface AgentFollowUpResponseItem {
   quickChips?: string[];
   isDone: boolean;
   timestamp: string;
+  questionTopic?: QuestionTopic;
 }
 
 interface AgentOrderCompleteItem {
@@ -67,28 +100,409 @@ type ChatItem =
   | AgentFollowUpResponseItem
   | AgentOrderCompleteItem;
 
+/**
+ * Classifies a user question or topic into specific intent domains
+ */
+function classifyTopic(text: string, eventCategory?: string): QuestionTopic {
+  const clean = text.toLowerCase();
+  if (
+    clean.includes('캘린더') ||
+    clean.includes('이벤트') ||
+    clean.includes('일정') ||
+    clean.includes('컨센서스')
+  ) {
+    return 'EVENT_CALENDAR';
+  }
+  if (
+    clean.includes('옵션') ||
+    clean.includes('콜') ||
+    clean.includes('풋') ||
+    clean.includes('oi') ||
+    clean.includes('행사가') ||
+    clean.includes('베팅') ||
+    eventCategory === '옵션'
+  ) {
+    return 'OPTIONS';
+  }
+  if (
+    clean.includes('기관') ||
+    clean.includes('연기금') ||
+    clean.includes('외국인') ||
+    clean.includes('수급') ||
+    clean.includes('순매수') ||
+    clean.includes('동향') ||
+    eventCategory === '수급'
+  ) {
+    return 'FUND_FLOW';
+  }
+  if (
+    clean.includes('과거') ||
+    clean.includes('사례') ||
+    clean.includes('유사') ||
+    clean.includes('결과') ||
+    clean.includes('패턴')
+  ) {
+    return 'PAST_CASE';
+  }
+  if (
+    clean.includes('비교') ||
+    clean.includes('경쟁사') ||
+    clean.includes('하이닉스') ||
+    clean.includes('마이크론') ||
+    clean.includes('엔비디아')
+  ) {
+    return 'PEER_COMPARE';
+  }
+  return 'GENERAL';
+}
+
+/**
+ * Generates context-aware interactive elements (Data Actions, Suggested Questions, Execution Actions)
+ * matching the answer topic and preventing context pollution.
+ */
+function getInteractiveElements(
+  topic: QuestionTopic,
+  event: MarketEvent,
+  isHeld: boolean
+) {
+  let dataActions: { label: string; actionId: string }[] = [];
+  let suggestedQuestions: string[] = [];
+
+  switch (topic) {
+    case 'EVENT_CALENDAR':
+      dataActions = [
+        { label: '주요 이벤트 타임라인 보기 〉', actionId: 'timeline' },
+        { label: '다음 실적 컨센서스 보기 〉', actionId: 'consensus' },
+      ];
+      suggestedQuestions = [
+        '실적 전후 변동성은? ↗',
+        '옵션 체인 분포는? ↗',
+        '유사 베팅 과거 결과는? ↗',
+      ];
+      break;
+
+    case 'OPTIONS':
+      dataActions = [
+        { label: '행사가별 OI 보기 〉', actionId: 'oi_chain' },
+        { label: '콜·풋 유입 비교 〉', actionId: 'call_put_ratio' },
+        { label: '옵션 만기 구조 보기 〉', actionId: 'expiry_structure' },
+      ];
+      suggestedQuestions = [
+        '실적 전후 변동성은? ↗',
+        '유사 베팅 과거 결과는? ↗',
+        '주요 이벤트 캘린더는? ↗',
+      ];
+      break;
+
+    case 'FUND_FLOW':
+      dataActions = [
+        { label: '최근 20일 수급 추이 보기 〉', actionId: 'supply_20d' },
+        { label: '수급 주체별 비교 보기 〉', actionId: 'investor_breakdown' },
+      ];
+      suggestedQuestions = [
+        '과거 동반매수 이후에는? ↗',
+        'SK하이닉스와 비교해줘 ↗',
+        '외국인 매수가 계속될 가능성은? ↗',
+      ];
+      break;
+
+    case 'PAST_CASE':
+      dataActions = [
+        { label: '과거 사례 전체 보기 〉', actionId: 'past_cases_all' },
+        { label: '현재 사례와 비교 〉', actionId: 'compare_current' },
+        { label: '수익률 분포 보기 〉', actionId: 'return_distribution' },
+      ];
+      suggestedQuestions = [
+        '기관·연기금 동향은? ↗',
+        '주요 이벤트 캘린더는? ↗',
+        '다음 실적 컨센서스는? ↗',
+      ];
+      break;
+
+    case 'PEER_COMPARE':
+      dataActions = [
+        { label: '핵심 지표 비교 보기 〉', actionId: 'key_metrics_compare' },
+        { label: '수급 추이 비교 〉', actionId: 'supply_compare' },
+      ];
+      suggestedQuestions = [
+        '기관·연기금 동향은? ↗',
+        '과거 6회 사례 상세히 ↗',
+      ];
+      break;
+
+    default:
+      if (event.category === '옵션') {
+        dataActions = [
+          { label: '행사가별 OI 보기 〉', actionId: 'oi_chain' },
+          { label: '콜·풋 유입 비교 〉', actionId: 'call_put_ratio' },
+        ];
+        suggestedQuestions = [
+          '옵션 체인 분포는? ↗',
+          '유사 베팅 과거 결과는? ↗',
+          '주요 이벤트 캘린더는? ↗',
+        ];
+      } else if (event.category === '수급') {
+        dataActions = [
+          { label: '최근 20일 수급 추이 보기 〉', actionId: 'supply_20d' },
+          { label: '수급 주체별 비교 보기 〉', actionId: 'investor_breakdown' },
+        ];
+        suggestedQuestions = [
+          '기관·연기금 동향은? ↗',
+          '과거 6회 사례 상세히 ↗',
+          'SK하이닉스와 수급 비교 ↗',
+        ];
+      } else {
+        dataActions = [
+          { label: '주요 이벤트 타임라인 보기 〉', actionId: 'timeline' },
+          { label: '다음 실적 컨센서스 보기 〉', actionId: 'consensus' },
+        ];
+        suggestedQuestions = [
+          '다음 실적 컨센서스는? ↗',
+          '주요 이벤트 캘린더는? ↗',
+        ];
+      }
+      break;
+  }
+
+  const executionActions = [
+    { id: 'trade', label: isHeld ? '추가 주문' : '주문하기', primary: true },
+    { id: 'fav', label: '관심종목 추가', primary: false },
+    { id: 'alert', label: isHeld ? '목표가·손절가' : '알림 설정', primary: false },
+  ];
+
+  return { dataActions, suggestedQuestions, executionActions };
+}
+
+/**
+ * Inline compact visualizer for Data Action expansion
+ */
+const InlineDataVisualizer: React.FC<{ actionId: string; label: string; companyName: string }> = ({
+  actionId,
+  label,
+  companyName,
+}) => {
+  if (actionId === 'supply_20d' || actionId === 'supply_compare') {
+    return (
+      <div className="bg-slate-900 text-white p-3.5 rounded-xl text-xs space-y-2.5 my-2 border border-slate-800 shadow-sm animate-fadeIn">
+        <div className="flex justify-between items-center border-b border-slate-800 pb-2">
+          <span className="font-bold text-slate-200">최근 20일 누적 순매수 추이</span>
+          <span className="text-[10px] text-slate-400">단위: 억 원</span>
+        </div>
+        <div className="space-y-2 text-[11.5px]">
+          <div>
+            <div className="flex justify-between text-[11px] mb-1">
+              <span className="text-emerald-400 font-medium">외국인</span>
+              <span className="font-bold text-emerald-400">+8,420억</span>
+            </div>
+            <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+              <div className="bg-emerald-500 h-full w-[85%]"></div>
+            </div>
+          </div>
+          <div>
+            <div className="flex justify-between text-[11px] mb-1">
+              <span className="text-blue-400 font-medium">기관</span>
+              <span className="font-bold text-blue-400">+2,350억</span>
+            </div>
+            <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+              <div className="bg-blue-500 h-full w-[40%]"></div>
+            </div>
+          </div>
+          <div>
+            <div className="flex justify-between text-[11px] mb-1">
+              <span className="text-purple-400 font-medium">연기금</span>
+              <span className="font-bold text-purple-400">+1,250억</span>
+            </div>
+            <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+              <div className="bg-purple-500 h-full w-[25%]"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (actionId === 'investor_breakdown') {
+    return (
+      <div className="bg-white border border-slate-200 p-3.5 rounded-xl text-xs space-y-2 my-2 shadow-xs animate-fadeIn">
+        <div className="font-bold text-slate-900 border-b border-slate-100 pb-1.5">수급 주체별 순매수 비중</div>
+        <div className="grid grid-cols-3 gap-2 pt-1 text-center">
+          <div className="bg-emerald-50 border border-emerald-100 p-2 rounded-lg">
+            <div className="text-[10px] text-emerald-700 font-medium">외국인</div>
+            <div className="text-xs font-bold text-emerald-900 mt-0.5">58.4%</div>
+          </div>
+          <div className="bg-blue-50 border border-blue-100 p-2 rounded-lg">
+            <div className="text-[10px] text-blue-700 font-medium">기관</div>
+            <div className="text-xs font-bold text-blue-900 mt-0.5">28.2%</div>
+          </div>
+          <div className="bg-purple-50 border border-purple-100 p-2 rounded-lg">
+            <div className="text-[10px] text-purple-700 font-medium">연기금</div>
+            <div className="text-xs font-bold text-purple-900 mt-0.5">13.4%</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (actionId === 'oi_chain' || actionId === 'call_put_ratio' || actionId === 'expiry_structure') {
+    return (
+      <div className="bg-slate-900 text-white p-3.5 rounded-xl text-xs space-y-2.5 my-2 border border-slate-800 shadow-sm animate-fadeIn">
+        <div className="flex justify-between items-center border-b border-slate-800 pb-2">
+          <span className="font-bold text-slate-200">{companyName} 옵션 체인 미결제약정(OI)</span>
+          <span className="text-[10px] text-amber-400 font-bold">만기: Jun 2027</span>
+        </div>
+        <div className="space-y-1.5 text-[11px]">
+          <div className="flex justify-between p-1.5 bg-slate-800/80 rounded">
+            <span className="text-slate-300">$250 콜 행사가</span>
+            <span className="font-bold text-white">1,050 계약 (OI)</span>
+          </div>
+          <div className="flex justify-between p-1.5 bg-blue-900/50 border border-blue-500/40 rounded">
+            <span className="text-blue-300 font-bold">$260 콜 행사가 (Ask Sweep)</span>
+            <span className="font-bold text-amber-300">1,270 계약 (+202% 스파이크)</span>
+          </div>
+          <div className="flex justify-between p-1.5 bg-slate-800/80 rounded">
+            <span className="text-slate-300">$300 콜 행사가</span>
+            <span className="font-bold text-white">980 계약 (OI)</span>
+          </div>
+        </div>
+        <div className="flex justify-between text-[10.5px] text-slate-400 pt-1 border-t border-slate-800">
+          <span>풋/콜 비율 (PCR): <strong className="text-emerald-400">0.38 (Bullish)</strong></span>
+          <span>당일 체결 프리미엄: <strong className="text-white">$1.2M</strong></span>
+        </div>
+      </div>
+    );
+  }
+
+  if (actionId === 'timeline' || actionId === 'consensus') {
+    return (
+      <div className="bg-white border border-slate-200 p-3.5 rounded-xl text-xs space-y-2.5 my-2 shadow-xs animate-fadeIn">
+        <div className="font-bold text-slate-900 border-b border-slate-100 pb-1.5 flex justify-between items-center">
+          <span>{companyName} 주요 타임라인 & 실적 일정</span>
+          <span className="text-[10px] text-blue-600 font-bold bg-blue-50 px-2 py-0.5 rounded">2026-2027 Roadmap</span>
+        </div>
+        <div className="space-y-2 text-[11px]">
+          <div className="flex items-start gap-2">
+            <div className="w-1.5 h-1.5 rounded-full bg-blue-600 mt-1 shrink-0"></div>
+            <div>
+              <div className="font-bold text-slate-800">다음 실적 발표 예정</div>
+              <div className="text-slate-500 text-[10px]">Q3 어닝 발표 & 가이던스 상향 지속 여부</div>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <div className="w-1.5 h-1.5 rounded-full bg-purple-600 mt-1 shrink-0"></div>
+            <div>
+              <div className="font-bold text-slate-800">2026 Q4: 차세대 AI 가속기 MI350X 양산</div>
+              <div className="text-slate-500 text-[10px]">대형 빅테크 공급망 납품 본격화</div>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <div className="w-1.5 h-1.5 rounded-full bg-amber-600 mt-1 shrink-0"></div>
+            <div>
+              <div className="font-bold text-slate-800">2027 Jun: 대형 OTM 옵션 만기 ($260 Strike)</div>
+              <div className="text-slate-500 text-[10px]">850계약 ($1.2M) 포지션 만기 도래</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (actionId === 'past_cases_all' || actionId === 'compare_current' || actionId === 'return_distribution') {
+    return (
+      <div className="bg-white border border-slate-200 p-3.5 rounded-xl text-xs space-y-2 my-2 shadow-xs animate-fadeIn">
+        <div className="font-bold text-slate-900 border-b border-slate-100 pb-1.5 flex justify-between">
+          <span>과거 유사 이벤트 성과 분석</span>
+          <span className="text-emerald-600 font-bold text-[11px]">성공률 75% (3/4회)</span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-center pt-1">
+          <div className="bg-slate-50 p-2 rounded-lg border border-slate-100">
+            <div className="text-[10px] text-slate-500">평균 주가 상승폭</div>
+            <div className="text-xs font-bold text-emerald-600 mt-0.5">+62.0%</div>
+          </div>
+          <div className="bg-slate-50 p-2 rounded-lg border border-slate-100">
+            <div className="text-[10px] text-slate-500">행사가 달성 소요시간</div>
+            <div className="text-xs font-bold text-blue-600 mt-0.5">7.2개월</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (actionId === 'key_metrics_compare') {
+    return (
+      <div className="bg-white border border-slate-200 p-3.5 rounded-xl text-xs space-y-2 my-2 shadow-xs animate-fadeIn">
+        <div className="font-bold text-slate-900 border-b border-slate-100 pb-1.5">동종업계 상대 밸류에이션 비교</div>
+        <div className="grid grid-cols-2 gap-2 text-center pt-1 text-[11px]">
+          <div className="bg-blue-50/70 p-2 rounded-lg border border-blue-100">
+            <div className="font-bold text-blue-900">{companyName}</div>
+            <div className="text-[10px] text-slate-600 mt-1">PBR: 1.25배</div>
+            <div className="text-[10px] text-slate-600">외국인 지분율: 54.2%</div>
+          </div>
+          <div className="bg-slate-50 p-2 rounded-lg border border-slate-200">
+            <div className="font-bold text-slate-800">동종 경쟁사</div>
+            <div className="text-[10px] text-slate-600 mt-1">PBR: 1.85배</div>
+            <div className="text-[10px] text-slate-600">외국인 지분율: 58.0%</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl text-xs text-slate-700 my-2">
+      {label} 데이터를 요약 조회하고 있습니다.
+    </div>
+  );
+};
+
 export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
+  // Conversation & Interaction Modes
+  const [conversationMode, setConversationMode] = useState<ConversationMode>('ANALYSIS');
+  const [tradeDraft, setTradeDraft] = useState<TradeDraft | null>(null);
+  const [pendingTradeField, setPendingTradeField] = useState<PendingTradeField>(null);
+  const [isOrderAssistActive, setIsOrderAssistActive] = useState<boolean>(false);
+  const customInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Coach Mark state (first-time user hint)
+  const [isCoachMarkDismissed, setIsCoachMarkDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('agentTradeCoachSeen') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleDismissCoachMark = () => {
+    try {
+      localStorage.setItem('agentTradeCoachSeen', 'true');
+    } catch {}
+    setIsCoachMarkDismissed(true);
+  };
+
+  // Chat State
   const [chatItems, setChatItems] = useState<ChatItem[]>([]);
   const [customInput, setCustomInput] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
 
-  // Held stock context
-  const isHeldStock = event.ticker === '005930' || event.companyName.includes('삼성전자') || event.companyName.includes('SK하이닉스');
+  // Inline Expanded Data Actions State: Key = `${itemId}_${actionId}`
+  const [expandedDataActions, setExpandedDataActions] = useState<Record<string, boolean>>({});
+
+  // Held Stock Context
+  const isHeldStock =
+    event.ticker === '005930' ||
+    event.companyName.includes('삼성전자') ||
+    event.companyName.includes('SK하이닉스');
   const holdingQty = event.ticker === '005930' ? 12 : event.ticker === '000660' ? 5 : 0;
 
   // Favorites & Toast
   const [favoriteTickers, setFavoriteTickers] = useState<Set<string>>(new Set(['005930']));
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Modals state
+  // Modals
   const [isOrderSheetOpen, setIsOrderSheetOpen] = useState<boolean>(false);
   const [orderSheetSide, setOrderSheetSide] = useState<'BUY' | 'SELL'>('BUY');
   const [isNotificationModalOpen, setIsNotificationModalOpen] = useState<boolean>(false);
   const [isDataModalOpen, setIsDataModalOpen] = useState<boolean>(false);
   const [activeDataTitle, setActiveDataTitle] = useState<string>('');
-
-  // Trade intent states
-  const [pendingTradeIntent, setPendingTradeIntent] = useState<TradeIntent | null>(null);
   const [activeModalIntent, setActiveModalIntent] = useState<TradeIntent | null>(null);
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
 
@@ -101,6 +515,7 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
   };
 
   const handleToggleFavorite = () => {
+    setConversationMode('ACTION');
     const isFav = favoriteTickers.has(event.ticker);
     const updated = new Set(favoriteTickers);
     if (isFav) {
@@ -114,6 +529,7 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
   };
 
   const handleSaveNotification = (settings: { options: string[]; targetPrice?: string; stopLoss?: string }) => {
+    setConversationMode('ACTION');
     setIsNotificationModalOpen(false);
     showToast(`${event.companyName} 알림 설정이 완료되었습니다.`);
 
@@ -134,16 +550,18 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     setIsConfirmModalOpen(true);
   };
 
-  // Scroll management
   const handleScroll = () => {
     if (!scrollRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
-    const isAtBottom = scrollHeight - scrollTop - clientHeight < 60;
-    userHasScrolledUpRef.current = !isAtBottom;
+    if (scrollHeight - scrollTop - clientHeight > 100) {
+      userHasScrolledUpRef.current = true;
+    } else {
+      userHasScrolledUpRef.current = false;
+    }
   };
 
   const scrollToBottomIfNeeded = () => {
-    if (scrollRef.current && !userHasScrolledUpRef.current) {
+    if (!userHasScrolledUpRef.current && scrollRef.current) {
       scrollRef.current.scrollTo({
         top: scrollRef.current.scrollHeight,
         behavior: 'smooth',
@@ -153,9 +571,8 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
 
   useEffect(() => {
     scrollToBottomIfNeeded();
-  }, [chatItems]);
+  }, [chatItems, expandedDataActions]);
 
-  // Format **text** to strong bold with subtle background highlight
   const renderFormattedText = (text: string) => {
     if (!text) return null;
     const parts = text.split(/(\*\*.*?\*\*)/g);
@@ -171,12 +588,13 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     });
   };
 
-  // Initial load effect: Event -> Normalized Question -> Thinking -> Natural Streaming Answer
+  // Initial Load Effect: Natural streaming main response
   useEffect(() => {
     let isMounted = true;
     const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
 
-    // STEP 1: Show User Question immediately (150ms)
+    setConversationMode('ANALYSIS');
+
     const timer1 = setTimeout(() => {
       if (!isMounted) return;
 
@@ -191,7 +609,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
       setChatItems([userMsg]);
       setIsProcessing(true);
 
-      // STEP 2: Show Thinking Indicator after 200ms
       setTimeout(() => {
         if (!isMounted) return;
 
@@ -202,7 +619,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
 
         setChatItems((prev) => [...prev, thinkingMsg]);
 
-        // STEP 3: Replace thinking indicator with streaming Main Response after 600ms
         setTimeout(() => {
           if (!isMounted) return;
 
@@ -219,16 +635,13 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
             timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
           };
 
-          // Remove thinking item and append agent response
           setChatItems((prev) => prev.filter((it) => it.kind !== 'thinking').concat(initialAgentItem));
 
-          // Prepare full paragraph texts
           const para1Full = event.detail.section1Summary;
           const para2Full = event.detail.section2Points
             .map((p) => `**${p.title}**\n${p.content}`)
             .join('\n\n');
 
-          // Stream Paragraph 1 in natural chunks
           let p1Index = 0;
           const chunkSize = 16;
           const streamIntervalP1 = setInterval(() => {
@@ -251,7 +664,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                 )
               );
 
-              // Pause 200ms after Para 1 + Chart before streaming Para 2
               setTimeout(() => {
                 let p2Index = 0;
                 const streamIntervalP2 = setInterval(() => {
@@ -310,16 +722,16 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     };
   }, [event]);
 
-  // Handle follow-up question clicks, quick chips, or custom user inputs
+  // Main User Input Handler with Strict Intent Routing
   const handleUserInput = (inputText: string) => {
     if (isProcessing) return;
 
-    const qClean = inputText.replace(' ↗', '').trim();
+    const qClean = inputText.replace(' ↗', '').replace(' 〉', '').trim();
     if (!qClean) return;
 
     const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
 
-    // 1. Append User Message Bubble
+    // Append User Message Bubble
     const userMsg: UserMessageItem = {
       id: `user-f-${Date.now()}`,
       kind: 'user',
@@ -331,104 +743,122 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     setChatItems((prev) => [...prev, userMsg]);
     setIsProcessing(true);
 
-    // Check if user input expresses explicit trade intent or continues pending intent
-    const isTrade =
-      isTradeIntentText(qClean) ||
-      pendingTradeIntent !== null ||
-      qClean.includes('주') ||
+    // Cancel Command in Trade Mode
+    const isCancelCommand = qClean === '취소' || qClean === '주문 취소' || qClean === '주문취소' || qClean === '취소하기';
+    if (isCancelCommand && conversationMode === 'TRADE') {
+      handleCancelTrade();
+      return;
+    }
+
+    // Watchlist Intent Detection via Natural Language
+    const isWatchlistIntent =
+      qClean.includes('관심종목') ||
+      qClean.includes('관심 종목') ||
+      qClean.includes('즐겨찾기');
+
+    if (isWatchlistIntent && conversationMode !== 'TRADE') {
+      const isFav = favoriteTickers.has(event.ticker);
+      handleToggleFavorite();
+      const responseId = `agent-f-ans-${Date.now()}`;
+      const actionText = isFav ? '관심종목에서 해제했습니다.' : '관심종목에 추가했습니다.';
+      const followUpMsg: AgentFollowUpResponseItem = {
+        id: responseId,
+        kind: 'agent_followup',
+        streamedContent: `**${event.companyName}** (${event.ticker})을(를) ${actionText}`,
+        isDone: true,
+        timestamp: nowStr,
+      };
+      setChatItems((prev) => [...prev, followUpMsg]);
+      setIsProcessing(false);
+      return;
+    }
+
+    // Alert Intent Detection via Natural Language
+    const isAlertIntent =
+      (qClean.includes('알림') || qClean.includes('목표가') || qClean.includes('손절가')) &&
+      !qClean.includes('매수') &&
+      !qClean.includes('매도');
+
+    if (isAlertIntent && conversationMode !== 'TRADE') {
+      setIsNotificationModalOpen(true);
+      const responseId = `agent-f-ans-${Date.now()}`;
+      const followUpMsg: AgentFollowUpResponseItem = {
+        id: responseId,
+        kind: 'agent_followup',
+        streamedContent: `**${event.companyName}** (${event.ticker}) 알림 설정 창을 열었습니다. 목표가 및 손절가 조건 또는 실적 알림 조건을 설정해 주세요.`,
+        isDone: true,
+        timestamp: nowStr,
+      };
+      setChatItems((prev) => [...prev, followUpMsg]);
+      setIsProcessing(false);
+      return;
+    }
+
+    const isTradeParameterInput =
+      /^\d+\s*주?$/.test(qClean) ||
       qClean.includes('시장가') ||
       qClean.includes('지정가') ||
-      qClean.includes('전량');
+      qClean.includes('전량') ||
+      qClean.includes('직접 입력');
 
-    if (isTrade) {
-      const parseResult = parseTradeIntent(qClean, event.companyName, pendingTradeIntent);
+    // Intent Routing Rule:
+    // Trade Continuation is ONLY active if conversationMode === "TRADE" AND pendingTradeField !== null AND text is trade parameter input
+    const isExplicitTrade = isTradeIntentText(qClean);
+    const isTradeContinuation = conversationMode === 'TRADE' && pendingTradeField !== null && isTradeParameterInput;
 
-      setTimeout(() => {
-        const thinkingItem: ThinkingItem = {
-          id: `thinking-f-${Date.now()}`,
-          kind: 'thinking',
+    if (isExplicitTrade || isTradeContinuation) {
+      setConversationMode('TRADE');
+
+      const parseResult = parseTradeIntent(
+        qClean,
+        event.companyName,
+        tradeDraft
+          ? {
+              intent: 'TRADE',
+              companyName: tradeDraft.companyName || event.companyName,
+              symbol: tradeDraft.symbol || event.ticker,
+              side: tradeDraft.side || 'BUY',
+              quantity: tradeDraft.quantity,
+              orderType: tradeDraft.orderType,
+              isComplete: false,
+            }
+          : null
+      );
+
+      const parsedIntent = parseResult.intent;
+
+      if (parsedIntent) {
+        const updatedDraft: TradeDraft = {
+          companyName: parsedIntent.companyName || event.companyName,
+          symbol: parsedIntent.symbol || event.ticker,
+          side: parsedIntent.side,
+          quantity: parsedIntent.quantity,
+          orderType: parsedIntent.orderType,
+          price: parsedIntent.limitPrice || null,
         };
-        setChatItems((prev) => [...prev, thinkingItem]);
+        setTradeDraft(updatedDraft);
 
-        setTimeout(() => {
-          setChatItems((prev) => prev.filter((it) => it.kind !== 'thinking'));
+        if (parsedIntent.isComplete) {
+          setActiveModalIntent(parsedIntent);
+          setIsConfirmModalOpen(true);
+        }
+      }
 
-          if (parseResult.needsClarification === 'STOCK_AMBIGUOUS') {
-            const responseId = `agent-f-ans-${Date.now()}`;
-            const initialFollowUp: AgentFollowUpResponseItem = {
-              id: responseId,
-              kind: 'agent_followup',
-              streamedContent: '어떤 종목의 주문을 진행할까요? 아래에서 종목을 선택해 주세요.',
-              quickChips: parseResult.ambiguousOptions?.map((opt) => `${opt.name} (${opt.ticker})`) || [],
-              isDone: true,
-              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
-            };
-            setChatItems((prev) => [...prev, initialFollowUp]);
-            setIsProcessing(false);
-            return;
-          }
-
-          if (parseResult.needsClarification === 'QTY_EXCEEDS_HOLDING') {
-            const responseId = `agent-f-ans-${Date.now()}`;
-            const limit = parseResult.holdingLimit || 12;
-            const initialFollowUp: AgentFollowUpResponseItem = {
-              id: responseId,
-              kind: 'agent_followup',
-              streamedContent: `현재 보유수량은 **${limit}주**입니다.\n요청하신 수량은 보유 수량을 초과하여 매도 주문을 진행할 수 없습니다.`,
-              quickChips: [`${limit}주 전량 매도`, '수량 다시 입력'],
-              isDone: true,
-              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
-            };
-            setChatItems((prev) => [...prev, initialFollowUp]);
-            setIsProcessing(false);
-            return;
-          }
-
-          if (parseResult.needsClarification === 'MISSING_QTY' && parseResult.intent) {
-            setPendingTradeIntent(parseResult.intent);
-            const responseId = `agent-f-ans-${Date.now()}`;
-            const initialFollowUp: AgentFollowUpResponseItem = {
-              id: responseId,
-              kind: 'agent_followup',
-              streamedContent: `**${parseResult.intent.companyName}** (${parseResult.intent.side === 'BUY' ? '매수' : '매도'}) 주문 수량을 입력하거나 아래에서 선택해 주세요.`,
-              quickChips: ['10주', '20주', '50주', '전량'],
-              isDone: true,
-              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
-            };
-            setChatItems((prev) => [...prev, initialFollowUp]);
-            setIsProcessing(false);
-            return;
-          }
-
-          if (parseResult.intent && parseResult.intent.isComplete) {
-            setPendingTradeIntent(null);
-            setActiveModalIntent(parseResult.intent);
-            setIsConfirmModalOpen(true);
-
-            const responseId = `agent-f-ans-${Date.now()}`;
-            const initialFollowUp: AgentFollowUpResponseItem = {
-              id: responseId,
-              kind: 'agent_followup',
-              streamedContent: `주문 요청을 확인했습니다.\n아래 주문 내용 확인창에서 최종 확인을 완료해 주세요.`,
-              isDone: true,
-              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
-            };
-            setChatItems((prev) => [...prev, initialFollowUp]);
-            setIsProcessing(false);
-            return;
-          }
-
-          // Fallback to standard follow-up answer
-          triggerStandardFollowUp(qClean);
-        }, 400);
-      }, 150);
+      setIsProcessing(false);
+      return;
     } else {
+      // Non-trade inquiry or follow-up question -> ALWAYS FOLLOW_UP / ANALYSIS Mode
+      setConversationMode('FOLLOW_UP');
+      setTradeDraft(null);
+      setPendingTradeField(null);
+
       triggerStandardFollowUp(qClean);
     }
   };
 
   const triggerStandardFollowUp = (qClean: string) => {
-    setPendingTradeIntent(null);
+    const topic = classifyTopic(qClean, event.category);
+
     setTimeout(() => {
       const thinkingItem: ThinkingItem = {
         id: `thinking-f-${Date.now()}`,
@@ -440,11 +870,17 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
       setTimeout(() => {
         const answers = event.detail.followUpAnswers || {};
         const lookupKey = Object.keys(answers).find(
-          (k) => k === qClean || k.replace(/\s*↗$/, '') === qClean.replace(/\s*↗$/, '')
+          (k) =>
+            k === qClean ||
+            k.replace(/\s*↗$/, '').trim() === qClean.replace(/\s*↗$/, '').trim()
         );
         const followUpObj = lookupKey ? answers[lookupKey] : undefined;
 
-        const defaultAns = `**${event.companyName}** 관련 질문("${qClean}")에 대한 AI 심층 Drill-down 분석입니다.\n\n해당 이슈와 관련하여 시장 수급 및 정량적 지표 분석 결과, 단기 변동성 확대를 이끄는 핵심 인자는 **${event.metricsText}** 지표로 확인됩니다.\n\n첫째, 최근 거래량 변화 및 주체별 수급 추이를 종합해 볼 때 기존 모멘텀의 지속 가능성이 유의미하게 유지되는 구간입니다.\n\n둘째, 동종 산업 밸류체인 내 타 종목과의 상대 수익률 비교 시 **${event.companyName}**의 상대적 강세 모멘텀이 당분간 지지선 근처에서 하방 리스크를 방어해 줄 것으로 평가됩니다.\n\n결론적으로 수급 흐름의 연속성과 주요 지지 가격대 이탈 여부를 실시간 추적하면서 차기 공시 및 실적 가이던스 변화를 점검하는 전략이 타당합니다.`;
+        let defaultAns = `**${event.companyName}** 관련 질문("${qClean}")에 대한 AI 심층 Drill-down 분석입니다.\n\n해당 이슈와 관련하여 시장 수급 및 정량적 지표 분석 결과, 단기 변동성 확대를 이끄는 핵심 인자는 **${event.metricsText}** 지표로 확인됩니다.\n\n첫째, 최근 거래량 변화 및 주체별 수급 추이를 종합해 볼 때 기존 모멘텀의 지속 가능성이 유의미하게 유지되는 구간입니다.\n\n둘째, 동종 산업 밸류체인 내 타 종목과의 상대 수익률 비교 시 **${event.companyName}**의 상대적 강세 모멘텀이 당분간 지지선 근처에서 하방 리스크를 방어해 줄 것으로 평가됩니다.\n\n결론적으로 수급 흐름의 연속성과 주요 지지 가격대 이탈 여부를 실시간 추적하면서 차기 공시 및 실적 가이던스 변화를 점검하는 전략이 타당합니다.`;
+
+        if (topic === 'EVENT_CALENDAR') {
+          defaultAns = `**${event.companyName}**의 이번 이벤트와 함께 확인할 주요 캘린더 일정은 차기 실적 발표와 전략 로드맵 발표입니다.\n\n단기 하루짜리 이벤트보다 향후 여러 분기의 실적과 가이던스 변화가 장기 포지션 가치에 더 핵심적입니다.\n\n**주요 확인 이벤트**\n- **다음 실적 발표**: 예정 일정 (Q3 어닝)\n- **주요 모멘텀**: 차세대 AI 가속기 및 서버 출하량 확대\n- **핵심 확인사항**: 분기 매출 성장률, 영업이익률, 주요 고객사 채택 가이던스`;
+        }
 
         const fullAnswerText = followUpObj?.answerText || defaultAns;
         const responseId = `agent-f-ans-${Date.now()}`;
@@ -454,11 +890,12 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
           kind: 'agent_followup',
           streamedContent: '',
           keyPoints: followUpObj?.keyPoints || [
-            '단기 변동성 구간 내 수급 유입 연속성 확인 필요',
-            '핵심 저항선 돌파 여부가 향후 트렌드 유지를 좌우',
+            '핵심 변동성 구간 내 모멘텀 지지 여부 점검 필요',
+            '차기 공시 및 주요 이벤트 일정이 주가 향방을 좌우',
           ],
           metrics: followUpObj?.additionalMetrics,
           isDone: false,
+          questionTopic: topic,
           timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
         };
 
@@ -497,6 +934,7 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
   const handleOrderConfirmed = (finalIntent: TradeIntent) => {
     setIsConfirmModalOpen(false);
     setActiveModalIntent(null);
+    setConversationMode('ACTION');
 
     const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
 
@@ -510,129 +948,302 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     setChatItems((prev) => [...prev, completeItem]);
   };
 
-  const renderActionExecutionLayer = (
-    suggestedQuestions?: string[],
-    dataActions?: { label: string }[]
-  ) => {
+  // Data Action Click Handler (Expand inline chart/data card)
+  const handleDataActionClick = (itemId: string, actionId: string) => {
+    setConversationMode('DATA_ACTION');
+    const key = `${itemId}_${actionId}`;
+    setExpandedDataActions((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
+  };
+
+  // Suggested Question Click Handler (ALWAYS FOLLOW_UP mode)
+  const handleSuggestedQuestionClick = (questionText: string) => {
+    if (isProcessing) return;
+    setConversationMode('FOLLOW_UP');
+    setTradeDraft(null);
+    setPendingTradeField(null);
+    handleUserInput(questionText);
+  };
+
+  const isUSStock = (symbol: string) => !/^\d+$/.test(symbol);
+
+  const isOrderDraftValid = (
+    draft: TradeDraft | null,
+    isHeld: boolean,
+    holding: number
+  ): boolean => {
+    if (!draft) return false;
+    if (!draft.symbol || !draft.companyName) return false;
+    if (draft.side !== 'BUY' && draft.side !== 'SELL') return false;
+    if (draft.quantity === null || draft.quantity <= 0) return false;
+    if (draft.orderType !== 'MARKET' && draft.orderType !== 'LIMIT') return false;
+    if (draft.orderType === 'LIMIT' && (draft.price === null || draft.price <= 0)) return false;
+    if (draft.side === 'SELL' && isHeld && draft.quantity > holding) return false;
+    return true;
+  };
+
+  // Execution Action Click Handler (MTS Shortcuts)
+  const handleExecutionActionClick = (actionId: string) => {
+    if (actionId === 'trade') {
+      handleOrderRequestClick();
+    } else if (actionId === 'fav') {
+      handleToggleFavorite();
+    } else if (actionId === 'alert') {
+      setConversationMode('ACTION');
+      setIsNotificationModalOpen(true);
+    }
+  };
+
+  // Quick Action Shortcut: "주문 요청" Click Handler
+  const handleOrderRequestClick = () => {
+    setConversationMode('TRADE');
+    setTradeDraft({
+      companyName: event.companyName,
+      symbol: event.ticker,
+      side: null,
+      quantity: null,
+      orderType: null,
+      price: null,
+    });
+    setPendingTradeField(null);
+    setIsOrderAssistActive(false);
+  };
+
+  const handleBuyButtonClick = () => {
+    if (isProcessing) return;
+    setConversationMode('TRADE');
+    setTradeDraft({
+      companyName: event.companyName,
+      symbol: event.ticker,
+      side: 'BUY',
+      quantity: null,
+      orderType: null,
+      price: null,
+    });
+    setPendingTradeField('quantity');
+
+    const sideLabel = isHeldStock ? '추가 매수' : '매수';
+    const responseId = `agent-f-ans-${Date.now()}`;
+    const tradeFollowUp: AgentFollowUpResponseItem = {
+      id: responseId,
+      kind: 'agent_followup',
+      streamedContent: `**${event.companyName}** (${sideLabel}) 주문 수량을 입력하거나 아래에서 선택해 주세요.`,
+      quickChips: ['10주', '20주', '50주', '직접 입력'],
+      isDone: true,
+      timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    setChatItems((prev) => [...prev, tradeFollowUp]);
+  };
+
+  const handleSellButtonClick = () => {
+    if (isProcessing) return;
+    setConversationMode('TRADE');
+    setTradeDraft({
+      companyName: event.companyName,
+      symbol: event.ticker,
+      side: 'SELL',
+      quantity: null,
+      orderType: null,
+      price: null,
+    });
+    setPendingTradeField('quantity');
+
+    const chips = isHeldStock ? ['10주', '20주', '전량', '직접 입력'] : ['10주', '20주', '50주', '직접 입력'];
+    const responseId = `agent-f-ans-${Date.now()}`;
+    const tradeFollowUp: AgentFollowUpResponseItem = {
+      id: responseId,
+      kind: 'agent_followup',
+      streamedContent: `**${event.companyName}** (매도) 주문 수량을 입력하거나 아래에서 선택해 주세요.` + (isHeldStock ? `\n(현재 보유수량: ${holdingQty}주)` : ''),
+      quickChips: chips,
+      isDone: true,
+      timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    setChatItems((prev) => [...prev, tradeFollowUp]);
+  };
+
+  const handleCancelTrade = () => {
+    setConversationMode('ANALYSIS');
+    setTradeDraft(null);
+    setPendingTradeField(null);
+
+    const responseId = `agent-f-ans-${Date.now()}`;
+    const cancelMsg: AgentFollowUpResponseItem = {
+      id: responseId,
+      kind: 'agent_followup',
+      streamedContent: '주문 요청이 취소되었습니다. 분석 화면으로 돌아갑니다.',
+      isDone: true,
+      timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    setChatItems((prev) => [...prev, cancelMsg]);
+  };
+
+  const handleSelectOrderType = (type: 'MARKET' | 'LIMIT') => {
+    const currentDraft = tradeDraft || {
+      companyName: event.companyName,
+      symbol: event.ticker,
+      side: 'BUY' as const,
+      quantity: 30,
+      orderType: type,
+      price: type === 'LIMIT' ? 75000 : null,
+    };
+
+    const updatedDraft: TradeDraft = {
+      ...currentDraft,
+      orderType: type,
+      price: type === 'LIMIT' ? 75000 : null,
+    };
+    setTradeDraft(updatedDraft);
+    setPendingTradeField(null);
+
+    const sideLabel = updatedDraft.side === 'BUY' ? '매수' : '매도';
+    const typeLabel = type === 'MARKET' ? '시장가' : '지정가(75,000원)';
+    const responseId = `agent-f-ans-${Date.now()}`;
+
+    // Automatically trigger confirmation sheet
+    setActiveModalIntent({
+      intent: 'TRADE',
+      symbol: updatedDraft.symbol,
+      companyName: updatedDraft.companyName,
+      side: updatedDraft.side,
+      quantity: updatedDraft.quantity || 30,
+      orderType: type,
+      limitPrice: type === 'LIMIT' ? 75000 : null,
+      isComplete: true,
+    });
+    setIsConfirmModalOpen(true);
+
+    const tradeFollowUp: AgentFollowUpResponseItem = {
+      id: responseId,
+      kind: 'agent_followup',
+      streamedContent: `**${updatedDraft.companyName}** ${updatedDraft.quantity || 30}주 ${sideLabel} (${typeLabel}) 주문 요청을 확인했습니다.\n아래 주문 내용 확인창에서 최종 확인을 완료해 주세요.`,
+      isDone: true,
+      timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+    };
+    setChatItems((prev) => [...prev, tradeFollowUp]);
+  };
+
+  // Render 3-Layer Interactive Structure (A. Data Actions, B. Suggested Questions, C. Execution Actions)
+  const renderActionExecutionLayer = (itemId: string, topic?: QuestionTopic) => {
+    // CRITICAL RULE: When in TRADE mode, completely HIDE Analysis UI (Data Actions, Suggested Questions, Execution Actions)
+    if (conversationMode === 'TRADE') {
+      return null;
+    }
+
     const isFav = favoriteTickers.has(event.ticker);
+    const resolvedTopic = topic || classifyTopic('', event.category);
+
+    const { dataActions, suggestedQuestions } = getInteractiveElements(
+      resolvedTopic,
+      event,
+      isHeldStock
+    );
 
     return (
       <div className="pl-8 pt-2 space-y-3.5 animate-fadeIn">
-        {/* 1. DATA ACTION BUTTONS (Optional) */}
-        {dataActions && dataActions.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 pb-1">
-            {dataActions.map((act, idx) => (
-              <button
-                key={idx}
-                onClick={() => {
-                  setActiveDataTitle(act.label);
-                  setIsDataModalOpen(true);
-                }}
-                className="text-[11px] font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200/90 px-3 py-1.5 rounded-lg transition-all flex items-center gap-1 active:scale-95 cursor-pointer"
-              >
-                <span>{act.label}</span>
-              </button>
-            ))}
+        {/* Layer 1: DATA ACTIONS (데이터 탐색) */}
+        {dataActions.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-extrabold text-slate-400 tracking-wider">
+              관련 데이터 탐색
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {dataActions.map((da) => {
+                const key = `${itemId}_${da.actionId}`;
+                const isExpanded = Boolean(expandedDataActions[key]);
+
+                return (
+                  <div key={da.actionId} className="w-full sm:w-auto">
+                    <button
+                      onClick={() => handleDataActionClick(itemId, da.actionId)}
+                      className={`text-[11.5px] font-bold px-3 py-1.5 rounded-xl border transition-all flex items-center justify-between gap-1.5 cursor-pointer shadow-2xs ${
+                        isExpanded
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                          : 'bg-white text-blue-700 border-blue-200/90 hover:bg-blue-50/80 hover:border-blue-300'
+                      }`}
+                    >
+                      <span>{da.label}</span>
+                      {isExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                      )}
+                    </button>
+
+                    {/* Inline Expandable Compact Chart / Data Card */}
+                    {isExpanded && (
+                      <InlineDataVisualizer
+                        actionId={da.actionId}
+                        label={da.label}
+                        companyName={event.companyName}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 
-        {/* Divider line */}
-        <div className="border-t border-slate-200/80 pt-3 space-y-3">
-          {/* 2. SUGGESTED QUESTIONS ("이어서 확인해보세요") */}
-          {suggestedQuestions && suggestedQuestions.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-extrabold text-slate-500 tracking-tight flex items-center gap-1">
-                <span>이어서 확인해보세요</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {suggestedQuestions.map((q, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => handleUserInput(q)}
-                    disabled={isProcessing}
-                    className="text-[11.5px] font-bold text-slate-800 bg-white hover:bg-blue-50/80 border border-slate-200 hover:border-blue-300 px-3 py-1.5 rounded-full shadow-2xs transition-all text-left flex items-center gap-1 cursor-pointer active:scale-95"
-                  >
-                    <span>{q}</span>
-                    <ArrowUpRight className="w-3 h-3 text-slate-400 shrink-0" />
-                  </button>
-                ))}
-              </div>
+        {/* Layer 2: SUGGESTED QUESTIONS (이어서 확인해보세요 - FOLLOW_UP) */}
+        {suggestedQuestions.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-extrabold text-slate-400 tracking-wider">
+              이어서 확인해보세요
             </div>
-          )}
-
-          {/* 3. EXECUTION ACTION BUTTONS ("실행하기") */}
-          <div className="space-y-1.5 pt-1">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-extrabold text-slate-500 tracking-tight">
-                {isHeldStock ? '주문 및 관리' : '실행하기'}
-              </span>
-              {isHeldStock && (
-                <span className="text-[10px] font-bold text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-100">
-                  보유 종목 ({holdingQty}주)
-                </span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-3 gap-2">
-              {isHeldStock ? (
-                <>
-                  <button
-                    onClick={() => {
-                      setOrderSheetSide('BUY');
-                      setIsOrderSheetOpen(true);
-                    }}
-                    className="h-11 bg-slate-900 text-white font-bold text-[12px] rounded-xl border border-slate-900 hover:bg-slate-800 transition-all flex items-center justify-center gap-1 shadow-2xs active:scale-95 cursor-pointer"
-                  >
-                    <span>추가 주문</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setOrderSheetSide('SELL');
-                      setIsOrderSheetOpen(true);
-                    }}
-                    className="h-11 bg-white text-blue-600 font-bold text-[12px] rounded-xl border border-blue-200 hover:bg-blue-50 transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer"
-                  >
-                    <span>매도하기</span>
-                  </button>
-                  <button
-                    onClick={() => setIsNotificationModalOpen(true)}
-                    className="h-11 bg-white text-slate-800 font-bold text-[12px] rounded-xl border border-slate-200 hover:bg-slate-50 transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer"
-                  >
-                    <span>목표가·손절가</span>
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    onClick={() => {
-                      setOrderSheetSide('BUY');
-                      setIsOrderSheetOpen(true);
-                    }}
-                    className="h-11 bg-slate-900 text-white font-bold text-[12.5px] rounded-xl border border-slate-900 hover:bg-slate-800 transition-all flex items-center justify-center gap-1 shadow-2xs active:scale-95 cursor-pointer"
-                  >
-                    <span>주문하기</span>
-                  </button>
-                  <button
-                    onClick={handleToggleFavorite}
-                    className={`h-11 font-bold text-[12px] rounded-xl border transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer ${
-                      isFav
-                        ? 'bg-amber-50 text-amber-800 border-amber-300'
-                        : 'bg-white text-slate-800 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span>{isFav ? '관심종목 ✓' : '관심종목 추가'}</span>
-                  </button>
-                  <button
-                    onClick={() => setIsNotificationModalOpen(true)}
-                    className="h-11 bg-white text-slate-800 font-bold text-[12px] rounded-xl border border-slate-200 hover:bg-slate-50 transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer"
-                  >
-                    <span>알림 설정</span>
-                  </button>
-                </>
-              )}
+            <div className="flex flex-wrap gap-1.5">
+              {suggestedQuestions.map((sq, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => handleSuggestedQuestionClick(sq)}
+                  disabled={isProcessing}
+                  className="text-[11.5px] font-bold text-slate-800 bg-white border border-slate-200/90 hover:border-slate-300 hover:bg-slate-50 px-3 py-1.5 rounded-xl transition-all cursor-pointer shadow-2xs active:scale-95 text-left disabled:opacity-50"
+                >
+                  {sq}
+                </button>
+              ))}
             </div>
           </div>
-        </div>
+        )}
+
+        {/* Layer 3: QUICK ACTIONS (관심종목, 알림 설정, 주문 요청) */}
+        {conversationMode !== 'TRADE' && (
+          <div className="space-y-1.5 pt-1 border-t border-slate-100">
+            <div className="text-[10px] font-extrabold text-slate-400 tracking-wider">
+              빠른 실행
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                onClick={() => handleUserInput(`${event.companyName} 관심종목에 추가해줘`)}
+                disabled={isProcessing}
+                className={`text-[11.5px] font-bold px-3 py-1.5 rounded-xl border transition-all flex items-center justify-center gap-1 cursor-pointer active:scale-95 shadow-2xs ${
+                  isFav
+                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                    : 'bg-white text-slate-800 border-amber-300 hover:bg-amber-50/50'
+                }`}
+              >
+                <span>{isFav ? '☆ 관심종목 ✓' : '☆ 관심종목 추가'}</span>
+              </button>
+
+              <button
+                onClick={() => handleUserInput(`${event.companyName} 알림 설정해줘`)}
+                disabled={isProcessing}
+                className="text-[11.5px] font-bold text-slate-800 bg-white border border-amber-300 hover:bg-amber-50/50 px-3 py-1.5 rounded-xl transition-all cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1"
+              >
+                <span>🔔 알림 설정</span>
+              </button>
+
+              <button
+                onClick={handleOrderRequestClick}
+                disabled={isProcessing}
+                className="text-[11.5px] font-bold text-orange-700 bg-orange-50/80 border border-orange-300 hover:bg-orange-100/80 px-3.5 py-1.5 rounded-xl transition-all cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1"
+              >
+                <span>↗ 주문 요청</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -660,14 +1271,13 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto p-4 space-y-5 pb-20 scrollbar-none"
+        className="flex-1 overflow-y-auto p-4 space-y-5 pb-32 scrollbar-none"
       >
         {chatItems.map((item) => {
           // 1. USER MESSAGE BUBBLE
           if (item.kind === 'user') {
             return (
               <div key={item.id} className="flex flex-col items-end gap-1 my-1 animate-fadeIn">
-                {/* Small Tag for Event-driven Question */}
                 {item.isAutoGenerated && (
                   <div className="flex items-center gap-1 text-[10px] font-extrabold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full border border-blue-200/80 mb-0.5">
                     <Sparkles className="w-2.5 h-2.5 text-blue-600" />
@@ -675,7 +1285,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   </div>
                 )}
 
-                {/* Right-aligned User Bubble */}
                 <div className="flex items-start justify-end gap-2 max-w-[88%]">
                   <div className="bg-blue-600 text-white p-3 rounded-2xl rounded-tr-xs text-xs font-semibold leading-relaxed shadow-xs">
                     <p className="whitespace-pre-line">{item.content}</p>
@@ -691,7 +1300,7 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
             );
           }
 
-          // 2. THINKING INDICATOR (Clean & Short)
+          // 2. THINKING INDICATOR
           if (item.kind === 'thinking') {
             return (
               <div key={item.id} className="flex items-center gap-2 my-2 text-xs font-semibold text-slate-500 animate-fadeIn">
@@ -710,11 +1319,10 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
             );
           }
 
-          // 3. MAIN AGENT RESPONSE (Clean ChatGPT / Gemini style - No giant card wrappers)
+          // 3. MAIN AGENT RESPONSE
           if (item.kind === 'agent_main') {
             return (
               <div key={item.id} className="space-y-3.5 my-2 animate-fadeIn">
-                {/* Agent Header */}
                 <div className="flex items-center gap-2 mb-1">
                   <div className="w-6 h-6 rounded-full bg-blue-600 text-white flex items-center justify-center font-bold shrink-0 shadow-2xs">
                     <Sparkles className="w-3.5 h-3.5" />
@@ -723,26 +1331,22 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   <span className="text-[10px] font-bold text-slate-400 ml-auto">{item.timestamp}</span>
                 </div>
 
-                {/* Streamed Paragraph 1 */}
                 <div className="text-xs text-slate-800 leading-relaxed font-normal whitespace-pre-line pl-8">
                   {renderFormattedText(item.streamedPara1)}
                 </div>
 
-                {/* Inline Chart Visualization (Appears naturally after Para 1 completes) */}
                 {item.isPara1Done && (
                   <div className="pl-8 my-3 animate-fadeIn">
                     <VisualizerDispatcher event={item.event} />
                   </div>
                 )}
 
-                {/* Streamed Paragraph 2 (Appears after Para 1) */}
                 {item.isPara1Done && item.streamedPara2 && (
                   <div className="text-xs text-slate-800 leading-relaxed font-normal whitespace-pre-line pl-8 border-t border-slate-100 pt-2">
                     {renderFormattedText(item.streamedPara2)}
                   </div>
                 )}
 
-                {/* Compact Metric Divider Table (Appears when Para 2 finishes) */}
                 {item.isPara2Done && (
                   <div className="pl-8 my-3 animate-fadeIn">
                     <div className="border-y border-slate-200/90 py-2 space-y-1 bg-white/60 px-3 rounded-lg">
@@ -764,7 +1368,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   </div>
                 )}
 
-                {/* Source Line & Citation */}
                 {item.isDone && (
                   <div className="pl-8 pt-1 text-[10px] text-slate-400 font-medium animate-fadeIn space-y-0.5">
                     <div>{item.event.detail.section4Source}</div>
@@ -774,15 +1377,8 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   </div>
                 )}
 
-                {/* 3-Layer Execution Structure: 1. Data Actions, 2. Suggested Questions, 3. Execution Action Buttons */}
-                {item.isDone &&
-                  renderActionExecutionLayer(
-                    item.event.detail.suggestedQuestions,
-                    [
-                      { label: '최근 20일 수급 추이 보기 ↗' },
-                      { label: '수급 주체별 비교 보기 ↗' },
-                    ]
-                  )}
+                {/* Render 3-Layer Structure (Data Action, Suggested Question, Execution) */}
+                {item.isDone && renderActionExecutionLayer(item.id)}
               </div>
             );
           }
@@ -791,7 +1387,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
           if (item.kind === 'agent_followup') {
             return (
               <div key={item.id} className="space-y-2.5 my-2 animate-fadeIn">
-                {/* Agent Header */}
                 <div className="flex items-center gap-2 mb-1">
                   <div className="w-6 h-6 rounded-full bg-blue-600 text-white flex items-center justify-center font-bold shrink-0 shadow-2xs">
                     <Sparkles className="w-3.5 h-3.5" />
@@ -800,12 +1395,10 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   <span className="text-[10px] font-bold text-slate-400 ml-auto">{item.timestamp}</span>
                 </div>
 
-                {/* Streamed Content */}
                 <div className="text-xs text-slate-800 leading-relaxed font-normal whitespace-pre-line pl-8">
                   {renderFormattedText(item.streamedContent)}
                 </div>
 
-                {/* Key Points */}
                 {item.isDone && item.keyPoints && item.keyPoints.length > 0 && (
                   <div className="pl-8 my-2">
                     <div className="bg-blue-50/70 border border-blue-100/90 rounded-xl p-2.5 space-y-1">
@@ -820,7 +1413,6 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   </div>
                 )}
 
-                {/* Metrics */}
                 {item.isDone && item.metrics && item.metrics.length > 0 && (
                   <div className="pl-8 my-2">
                     <div className="border-y border-slate-200/90 py-1.5 space-y-1 bg-white/60 px-3 rounded-lg">
@@ -834,15 +1426,8 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                   </div>
                 )}
 
-                {/* 3-Layer Execution Structure for Follow-up Response */}
-                {item.isDone &&
-                  renderActionExecutionLayer(
-                    item.quickChips || [
-                      '과거 유사 수급 이후에는? ↗',
-                      'SK하이닉스와 비교해줘 ↗',
-                    ],
-                    [{ label: '심층 수급 분해 표 보기 ↗' }]
-                  )}
+                {/* Render 3-Layer Structure for Follow-up Response */}
+                {item.isDone && renderActionExecutionLayer(item.id, item.questionTopic)}
               </div>
             );
           }
@@ -873,7 +1458,9 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                       </div>
                       <span
                         className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded ${
-                          isBuy ? 'bg-red-500/20 text-red-300 border border-red-500/30' : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                          isBuy
+                            ? 'bg-red-500/20 text-red-300 border border-red-500/30'
+                            : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
                         }`}
                       >
                         {isBuy ? '매수' : '매도'} {item.intent.quantity}주
@@ -892,7 +1479,9 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                       <div className="flex justify-between">
                         <span className="text-slate-400">주문 방식</span>
                         <span className="font-bold text-white">
-                          {item.intent.orderType === 'MARKET' ? '시장가' : `지정가 (${item.intent.limitPrice?.toLocaleString()}원)`}
+                          {item.intent.orderType === 'MARKET'
+                            ? '시장가'
+                            : `지정가 (${item.intent.limitPrice?.toLocaleString()}원)`}
                         </span>
                       </div>
                     </div>
@@ -908,27 +1497,362 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
 
           return null;
         })}
+
+        {/* TRADE MODE UI: Full Order Composer Panel */}
+        {conversationMode === 'TRADE' && tradeDraft && (
+          <div className="my-3 animate-fadeIn">
+            <div className="bg-white border-2 border-orange-500 rounded-2xl p-4 sm:p-5 shadow-md space-y-4">
+              {/* Panel Header */}
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-black text-orange-600">
+                    <span className="w-2 h-2 rounded-full bg-orange-500 animate-pulse"></span>
+                    <span>주문하기</span>
+                  </div>
+                  <h3 className="text-base font-extrabold text-slate-900 mt-0.5">
+                    {tradeDraft.companyName}{' '}
+                    <span className="text-xs text-slate-400 font-semibold">({tradeDraft.symbol})</span>
+                  </h3>
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] text-slate-400 block font-medium">현재가 (Mock)</span>
+                  <span className="text-xs font-black text-slate-800">
+                    {isUSStock(tradeDraft.symbol || event.ticker) ? '$125.00' : '75,000원'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 1. 주문 구분 */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center text-xs">
+                  <span className="font-extrabold text-slate-700">주문 구분</span>
+                  {tradeDraft.side === 'SELL' && isHeldStock && (
+                    <span className="text-[11px] text-blue-600 font-bold bg-blue-50 px-2 py-0.5 rounded border border-blue-100">
+                      보유수량 {holdingQty}주
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTradeDraft((prev) => prev ? { ...prev, side: 'BUY' } : null)}
+                    className={`py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer border ${
+                      tradeDraft.side === 'BUY'
+                        ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    매수
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTradeDraft((prev) => prev ? {
+                        ...prev,
+                        side: 'SELL',
+                        quantity: isHeldStock && prev.quantity ? Math.min(prev.quantity, holdingQty) : prev.quantity
+                      } : null);
+                    }}
+                    className={`py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer border ${
+                      tradeDraft.side === 'SELL'
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    매도
+                  </button>
+                </div>
+              </div>
+
+              {/* 2. 수량 */}
+              <div className="space-y-2">
+                <div className="flex justify-between items-center text-xs">
+                  <span className="font-extrabold text-slate-700">주문 수량</span>
+                  {tradeDraft.side === 'SELL' && isHeldStock && (
+                    <span className="text-[11px] text-slate-500 font-medium">
+                      최대 가능: {holdingQty}주
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between border border-slate-200 rounded-xl p-2 bg-slate-50">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const currentQty = tradeDraft.quantity || 10;
+                      setTradeDraft((prev) => prev ? { ...prev, quantity: Math.max(1, currentQty - 1) } : null);
+                    }}
+                    className="w-9 h-9 rounded-lg bg-white border border-slate-200 font-black text-slate-700 text-base flex items-center justify-center hover:bg-slate-100 active:scale-95 cursor-pointer shadow-2xs"
+                  >
+                    -
+                  </button>
+                  <div className="flex items-baseline gap-1">
+                    <input
+                      type="number"
+                      placeholder="수량 입력"
+                      value={tradeDraft.quantity !== null ? tradeDraft.quantity : ''}
+                      onChange={(e) => {
+                        const val = e.target.value === '' ? null : parseInt(e.target.value, 10);
+                        setTradeDraft((prev) => prev ? { ...prev, quantity: val } : null);
+                      }}
+                      className="w-24 text-center font-black text-base text-slate-900 bg-transparent focus:outline-none placeholder-slate-400"
+                    />
+                    <span className="text-xs font-bold text-slate-600">주</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const currentQty = tradeDraft.quantity || 0;
+                      setTradeDraft((prev) => prev ? { ...prev, quantity: currentQty + 1 } : null);
+                    }}
+                    className="w-9 h-9 rounded-lg bg-white border border-slate-200 font-black text-slate-700 text-base flex items-center justify-center hover:bg-slate-100 active:scale-95 cursor-pointer shadow-2xs"
+                  >
+                    +
+                  </button>
+                </div>
+
+                {/* Quick Quantity Chips */}
+                <div className="flex gap-1.5">
+                  {[10, 20, 50].map((qtyVal) => (
+                    <button
+                      key={qtyVal}
+                      type="button"
+                      onClick={() => setTradeDraft((prev) => prev ? { ...prev, quantity: qtyVal } : null)}
+                      className={`flex-1 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                        tradeDraft.quantity === qtyVal
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {qtyVal}주
+                    </button>
+                  ))}
+                  {tradeDraft.side === 'SELL' && isHeldStock && (
+                    <button
+                      type="button"
+                      onClick={() => setTradeDraft((prev) => prev ? { ...prev, quantity: holdingQty } : null)}
+                      className={`flex-1 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                        tradeDraft.quantity === holdingQty
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                      }`}
+                    >
+                      전량 ({holdingQty}주)
+                    </button>
+                  )}
+                </div>
+
+                {/* Qty Validation Warning */}
+                {tradeDraft.side === 'SELL' && isHeldStock && tradeDraft.quantity !== null && tradeDraft.quantity > holdingQty && (
+                  <div className="text-[11px] font-bold text-rose-600 bg-rose-50 border border-rose-200 p-2 rounded-lg flex items-center gap-1.5 animate-fadeIn">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>보유 수량({holdingQty}주)을 초과하여 매도할 수 없습니다.</span>
+                  </div>
+                )}
+              </div>
+
+              {/* 3. 주문 유형 */}
+              <div className="space-y-2">
+                <div className="text-xs font-extrabold text-slate-700">주문 유형</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTradeDraft((prev) => prev ? { ...prev, orderType: 'MARKET', price: null } : null)}
+                    className={`py-2.5 rounded-xl border text-xs font-black transition-all cursor-pointer ${
+                      tradeDraft.orderType === 'MARKET'
+                        ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    시장가
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTradeDraft((prev) => prev ? {
+                      ...prev,
+                      orderType: 'LIMIT',
+                      price: prev.price || (isUSStock(prev.symbol || event.ticker) ? 125 : 75000)
+                    } : null)}
+                    className={`py-2.5 rounded-xl border text-xs font-black transition-all cursor-pointer ${
+                      tradeDraft.orderType === 'LIMIT'
+                        ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    지정가
+                  </button>
+                </div>
+
+                {/* Limit Price Input Field */}
+                {tradeDraft.orderType === 'LIMIT' && (
+                  <div className="flex items-center justify-between border border-slate-200 rounded-xl p-2.5 bg-slate-50 animate-fadeIn">
+                    <span className="text-xs font-extrabold text-slate-700">주문 가격</span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        placeholder="가격 입력"
+                        value={tradeDraft.price !== null ? tradeDraft.price : ''}
+                        onChange={(e) => {
+                          const val = e.target.value === '' ? null : parseFloat(e.target.value);
+                          setTradeDraft((prev) => prev ? { ...prev, price: val } : null);
+                        }}
+                        className="w-28 text-right font-black text-sm text-slate-900 bg-white border border-slate-300 rounded-lg px-2.5 py-1 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                      />
+                      <span className="text-xs font-bold text-slate-700">
+                        {isUSStock(tradeDraft.symbol || event.ticker) ? 'USD' : '원'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 4. Live Order Summary */}
+              <div className="bg-slate-50 border border-slate-200/90 rounded-xl p-3 space-y-1.5 text-xs">
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500 font-medium">주문 종목</span>
+                  <span className="font-extrabold text-slate-900">
+                    {tradeDraft.companyName} <span className="text-slate-400 font-semibold">({tradeDraft.symbol})</span>
+                  </span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500 font-medium">주문 구분</span>
+                  <span className={`font-black ${
+                    tradeDraft.side === 'BUY' ? 'text-rose-600' : tradeDraft.side === 'SELL' ? 'text-blue-600' : 'text-amber-600'
+                  }`}>
+                    {tradeDraft.side === 'BUY' ? '매수' : tradeDraft.side === 'SELL' ? '매도' : '선택 대기'}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500 font-medium">주문 수량</span>
+                  <span className={`font-bold ${tradeDraft.quantity !== null ? 'text-slate-900' : 'text-amber-600'}`}>
+                    {tradeDraft.quantity !== null ? `${tradeDraft.quantity}주` : '선택 대기'}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500 font-medium">주문 방식</span>
+                  <span className={`font-bold ${tradeDraft.orderType !== null ? 'text-slate-900' : 'text-amber-600'}`}>
+                    {tradeDraft.orderType === 'MARKET'
+                      ? '시장가'
+                      : tradeDraft.orderType === 'LIMIT'
+                      ? tradeDraft.price !== null
+                        ? `지정가 (${isUSStock(tradeDraft.symbol || event.ticker) ? `$${tradeDraft.price}` : `${tradeDraft.price.toLocaleString()}원`})`
+                        : '지정가 (가격 선택 대기)'
+                      : '선택 대기'}
+                  </span>
+                </div>
+
+                {/* Estimated Price */}
+                {tradeDraft.quantity && (tradeDraft.orderType === 'MARKET' || (tradeDraft.orderType === 'LIMIT' && tradeDraft.price)) && (
+                  <div className="pt-2 border-t border-slate-200 flex justify-between items-center font-bold">
+                    <span className="text-slate-700">예상 주문금액</span>
+                    <span className="text-orange-700 text-sm font-black">
+                      {isUSStock(tradeDraft.symbol || event.ticker)
+                        ? `$${((tradeDraft.price || 125) * tradeDraft.quantity).toLocaleString()}`
+                        : `${((tradeDraft.price || 75000) * tradeDraft.quantity).toLocaleString()}원`}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* 5. Action Buttons */}
+              <div className="pt-1 flex items-center justify-between gap-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={handleCancelTrade}
+                  className="flex-1 h-10 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-all cursor-pointer active:scale-95"
+                >
+                  주문 취소
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!isOrderDraftValid(tradeDraft, isHeldStock, holdingQty)}
+                  onClick={() => {
+                    if (isOrderDraftValid(tradeDraft, isHeldStock, holdingQty)) {
+                      setActiveModalIntent({
+                        intent: 'TRADE',
+                        symbol: tradeDraft.symbol || event.ticker,
+                        companyName: tradeDraft.companyName || event.companyName,
+                        side: tradeDraft.side!,
+                        quantity: tradeDraft.quantity!,
+                        orderType: tradeDraft.orderType!,
+                        limitPrice: tradeDraft.orderType === 'LIMIT' ? tradeDraft.price : null,
+                        isComplete: true,
+                      });
+                      setIsConfirmModalOpen(true);
+                    }
+                  }}
+                  className="flex-1 h-10 bg-orange-600 hover:bg-orange-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-black text-xs rounded-xl transition-all cursor-pointer active:scale-95 shadow-xs"
+                >
+                  주문내용 확인
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Fixed Bottom Input Bar */}
-      <div className="absolute bottom-0 left-0 right-0 bg-white border-t border-slate-200/90 p-2.5 z-20 shadow-lg">
+      <div className="absolute bottom-0 left-0 right-0 bg-white border-t border-slate-200/90 p-2.5 z-20 shadow-lg space-y-1.5">
+        {/* Coach Mark (1-time initial notice for trade via dialogue) */}
+        {!isCoachMarkDismissed && conversationMode !== 'TRADE' && (
+          <div className="bg-white border border-slate-200/90 rounded-xl p-2.5 shadow-sm flex items-start justify-between gap-2 text-xs text-slate-800 animate-fadeIn">
+            <div className="space-y-0.5">
+              <div className="font-extrabold text-blue-700 flex items-center gap-1 text-[11.5px]">
+                <span>💬 주문도 대화로 요청할 수 있어요</span>
+              </div>
+              <p className="text-[11px] text-slate-500 font-medium">
+                예) "{event.companyName} 10주 매수해줘"
+              </p>
+            </div>
+            <button
+              onClick={handleDismissCoachMark}
+              className="text-[10px] font-bold text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 px-2 py-1 rounded-md transition-all cursor-pointer shrink-0"
+            >
+              확인
+            </button>
+          </div>
+        )}
+
         <form onSubmit={handleCustomSubmit} className="flex items-center gap-2">
           <input
+            ref={customInputRef}
             type="text"
-            placeholder="주문 요청 (예: 삼성전자 10주 매수해줘) 또는 질문..."
+            placeholder={
+              conversationMode === 'TRADE'
+                ? pendingTradeField === 'side'
+                  ? '매수 또는 매도를 입력하거나 선택해주세요'
+                  : pendingTradeField === 'quantity'
+                  ? '주문 수량을 입력해주세요 (예: 10주)'
+                  : pendingTradeField === 'orderType'
+                  ? '주문 방식을 입력해주세요 (예: 시장가, 지정가)'
+                  : pendingTradeField === 'price'
+                  ? '주문 가격을 입력해주세요 (예: 75,000원, 180달러)'
+                  : '주문 조건 또는 방식을 입력해주세요'
+                : isOrderAssistActive
+                ? `예: ${event.companyName} 10주 시장가로 매수해줘`
+                : '질문하거나 주문을 요청해보세요'
+            }
             value={customInput}
             onChange={(e) => setCustomInput(e.target.value)}
             disabled={isProcessing}
-            className="flex-1 bg-slate-100 border border-slate-200/80 rounded-xl px-3 py-2 text-xs font-medium text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all disabled:opacity-50"
+            className="flex-1 bg-slate-100 border border-slate-200/80 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:bg-white transition-all disabled:opacity-50"
           />
           <button
             type="submit"
             disabled={!customInput.trim() || isProcessing}
-            className="w-9 h-9 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white flex items-center justify-center font-bold transition-all shrink-0 cursor-pointer"
+            className="w-9 h-9 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:bg-slate-300 text-white flex items-center justify-center font-bold transition-all shrink-0 cursor-pointer shadow-2xs"
           >
             <Send className="w-4 h-4" />
           </button>
         </form>
+
+        {/* Capability Hint */}
+        {conversationMode !== 'TRADE' && (
+          <div className="text-[10.5px] font-medium text-slate-400 text-center tracking-tight">
+            분석 · 데이터 조회 · 관심종목 · 알림 · 주문 요청 가능
+          </div>
+        )}
       </div>
 
       {/* Order Config Sheet Modal */}
