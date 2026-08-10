@@ -1,7 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { MarketEvent, MetricItem } from '../types';
 import { VisualizerDispatcher } from './charts/VisualizerDispatcher';
-import { Sparkles, Send, User, ArrowUpRight } from 'lucide-react';
+import { Sparkles, Send, User, CheckCircle2, ArrowUpRight, ShoppingBag } from 'lucide-react';
+import {
+  TradeIntent,
+  parseTradeIntent,
+  isTradeIntentText,
+} from '../utils/tradeParser';
+import { TradeConfirmationModal } from './TradeConfirmationModal';
 
 interface AgentViewProps {
   event: MarketEvent;
@@ -39,16 +45,35 @@ interface AgentFollowUpResponseItem {
   streamedContent: string;
   keyPoints?: string[];
   metrics?: MetricItem[];
+  quickChips?: string[];
   isDone: boolean;
   timestamp: string;
 }
 
-type ChatItem = UserMessageItem | ThinkingItem | AgentMainResponseItem | AgentFollowUpResponseItem;
+interface AgentOrderCompleteItem {
+  id: string;
+  kind: 'agent_order_complete';
+  intent: TradeIntent;
+  timestamp: string;
+}
+
+type ChatItem =
+  | UserMessageItem
+  | ThinkingItem
+  | AgentMainResponseItem
+  | AgentFollowUpResponseItem
+  | AgentOrderCompleteItem;
 
 export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
   const [chatItems, setChatItems] = useState<ChatItem[]>([]);
   const [customInput, setCustomInput] = useState<string>('');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+
+  // Trade intent states
+  const [pendingTradeIntent, setPendingTradeIntent] = useState<TradeIntent | null>(null);
+  const [activeModalIntent, setActiveModalIntent] = useState<TradeIntent | null>(null);
+  const [isConfirmModalOpen, setIsConfirmModalOpen] = useState<boolean>(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const userHasScrolledUpRef = useRef<boolean>(false);
 
@@ -228,11 +253,13 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     };
   }, [event]);
 
-  // Handle follow-up question clicks or custom user inputs
-  const triggerFollowUpQuestion = (questionText: string) => {
+  // Handle follow-up question clicks, quick chips, or custom user inputs
+  const handleUserInput = (inputText: string) => {
     if (isProcessing) return;
 
-    const qClean = questionText.replace(' ↗', '');
+    const qClean = inputText.replace(' ↗', '').trim();
+    if (!qClean) return;
+
     const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
 
     // 1. Append User Message Bubble
@@ -247,7 +274,104 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     setChatItems((prev) => [...prev, userMsg]);
     setIsProcessing(true);
 
-    // 2. Append Thinking Indicator
+    // Check if user input expresses explicit trade intent or continues pending intent
+    const isTrade =
+      isTradeIntentText(qClean) ||
+      pendingTradeIntent !== null ||
+      qClean.includes('주') ||
+      qClean.includes('시장가') ||
+      qClean.includes('지정가') ||
+      qClean.includes('전량');
+
+    if (isTrade) {
+      const parseResult = parseTradeIntent(qClean, event.companyName, pendingTradeIntent);
+
+      setTimeout(() => {
+        const thinkingItem: ThinkingItem = {
+          id: `thinking-f-${Date.now()}`,
+          kind: 'thinking',
+        };
+        setChatItems((prev) => [...prev, thinkingItem]);
+
+        setTimeout(() => {
+          setChatItems((prev) => prev.filter((it) => it.kind !== 'thinking'));
+
+          if (parseResult.needsClarification === 'STOCK_AMBIGUOUS') {
+            const responseId = `agent-f-ans-${Date.now()}`;
+            const initialFollowUp: AgentFollowUpResponseItem = {
+              id: responseId,
+              kind: 'agent_followup',
+              streamedContent: '어떤 종목의 주문을 진행할까요? 아래에서 종목을 선택해 주세요.',
+              quickChips: parseResult.ambiguousOptions?.map((opt) => `${opt.name} (${opt.ticker})`) || [],
+              isDone: true,
+              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+            };
+            setChatItems((prev) => [...prev, initialFollowUp]);
+            setIsProcessing(false);
+            return;
+          }
+
+          if (parseResult.needsClarification === 'QTY_EXCEEDS_HOLDING') {
+            const responseId = `agent-f-ans-${Date.now()}`;
+            const limit = parseResult.holdingLimit || 12;
+            const initialFollowUp: AgentFollowUpResponseItem = {
+              id: responseId,
+              kind: 'agent_followup',
+              streamedContent: `현재 보유수량은 **${limit}주**입니다.\n요청하신 수량은 보유 수량을 초과하여 매도 주문을 진행할 수 없습니다.`,
+              quickChips: [`${limit}주 전량 매도`, '수량 다시 입력'],
+              isDone: true,
+              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+            };
+            setChatItems((prev) => [...prev, initialFollowUp]);
+            setIsProcessing(false);
+            return;
+          }
+
+          if (parseResult.needsClarification === 'MISSING_QTY' && parseResult.intent) {
+            setPendingTradeIntent(parseResult.intent);
+            const responseId = `agent-f-ans-${Date.now()}`;
+            const initialFollowUp: AgentFollowUpResponseItem = {
+              id: responseId,
+              kind: 'agent_followup',
+              streamedContent: `**${parseResult.intent.companyName}** (${parseResult.intent.side === 'BUY' ? '매수' : '매도'}) 주문 수량을 입력하거나 아래에서 선택해 주세요.`,
+              quickChips: ['10주', '20주', '50주', '전량'],
+              isDone: true,
+              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+            };
+            setChatItems((prev) => [...prev, initialFollowUp]);
+            setIsProcessing(false);
+            return;
+          }
+
+          if (parseResult.intent && parseResult.intent.isComplete) {
+            setPendingTradeIntent(null);
+            setActiveModalIntent(parseResult.intent);
+            setIsConfirmModalOpen(true);
+
+            const responseId = `agent-f-ans-${Date.now()}`;
+            const initialFollowUp: AgentFollowUpResponseItem = {
+              id: responseId,
+              kind: 'agent_followup',
+              streamedContent: `주문 요청을 확인했습니다.\n아래 주문 내용 확인창에서 최종 확인을 완료해 주세요.`,
+              isDone: true,
+              timestamp: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }),
+            };
+            setChatItems((prev) => [...prev, initialFollowUp]);
+            setIsProcessing(false);
+            return;
+          }
+
+          // Fallback to standard follow-up answer
+          triggerStandardFollowUp(qClean);
+        }, 400);
+      }, 150);
+    } else {
+      triggerStandardFollowUp(qClean);
+    }
+  };
+
+  const triggerStandardFollowUp = (qClean: string) => {
+    setPendingTradeIntent(null);
     setTimeout(() => {
       const thinkingItem: ThinkingItem = {
         id: `thinking-f-${Date.now()}`,
@@ -256,9 +380,8 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
 
       setChatItems((prev) => [...prev, thinkingItem]);
 
-      // 3. Replace thinking with streaming follow-up answer after ~500ms
       setTimeout(() => {
-        const followUpObj = event.detail.followUpAnswers?.[questionText] || event.detail.followUpAnswers?.[qClean];
+        const followUpObj = event.detail.followUpAnswers?.[qClean];
         const defaultAns = `**${event.companyName}** 관련 질문("${qClean}")에 대한 AI 추가 분석입니다.\n\n현재 수급 지표 및 공시 흐름을 볼 때, **${event.metricsText}** 지표의 변화 방향성이 단기 주가 흐름을 결정짓는 주요 모멘텀이 될 것으로 분석됩니다.`;
 
         const fullAnswerText = followUpObj?.answerText || defaultAns;
@@ -270,7 +393,7 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
           streamedContent: '',
           keyPoints: followUpObj?.keyPoints || [
             '단기 변동성 구간 내 수급 유입 연속성 확인 필요',
-            '핵심 저항선 돌파 여부가 향후 트렌드 유지를 좌우'
+            '핵심 저항선 돌파 여부가 향후 트렌드 유지를 좌우',
           ],
           metrics: followUpObj?.additionalMetrics,
           isDone: false,
@@ -309,13 +432,29 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
     }, 150);
   };
 
+  const handleOrderConfirmed = (finalIntent: TradeIntent) => {
+    setIsConfirmModalOpen(false);
+    setActiveModalIntent(null);
+
+    const nowStr = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+
+    const completeItem: AgentOrderCompleteItem = {
+      id: `agent-order-${Date.now()}`,
+      kind: 'agent_order_complete',
+      intent: finalIntent,
+      timestamp: nowStr,
+    };
+
+    setChatItems((prev) => [...prev, completeItem]);
+  };
+
   const handleCustomSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!customInput.trim() || isProcessing) return;
 
     const text = customInput.trim();
     setCustomInput('');
-    triggerFollowUpQuestion(text);
+    handleUserInput(text);
   };
 
   return (
@@ -446,9 +585,9 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                       {item.event.detail.suggestedQuestions.map((q, idx) => (
                         <button
                           key={idx}
-                          onClick={() => triggerFollowUpQuestion(q)}
+                          onClick={() => handleUserInput(q)}
                           disabled={isProcessing}
-                          className="text-[11px] font-bold text-slate-800 bg-white hover:bg-blue-50 border border-slate-200/90 hover:border-blue-300 px-3 py-1.5 rounded-full shadow-2xs transition-all text-left flex items-center gap-1.5"
+                          className="text-[11px] font-bold text-slate-800 bg-white hover:bg-blue-50 border border-slate-200/90 hover:border-blue-300 px-3 py-1.5 rounded-full shadow-2xs transition-all text-left flex items-center gap-1.5 cursor-pointer"
                         >
                           <span>{q}</span>
                           <ArrowUpRight className="w-3 h-3 text-slate-400" />
@@ -478,6 +617,23 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
                 <div className="text-xs text-slate-800 leading-relaxed font-normal whitespace-pre-line pl-8">
                   {renderFormattedText(item.streamedContent)}
                 </div>
+
+                {/* Quick Chips */}
+                {item.isDone && item.quickChips && item.quickChips.length > 0 && (
+                  <div className="pl-8 my-2 flex flex-wrap gap-1.5 animate-fadeIn">
+                    {item.quickChips.map((chip, idx) => (
+                      <button
+                        key={idx}
+                        onClick={() => handleUserInput(chip)}
+                        disabled={isProcessing}
+                        className="text-[11.5px] font-bold text-slate-800 bg-white hover:bg-slate-100 border border-slate-200 px-3 py-1.5 rounded-xl shadow-2xs transition-all flex items-center gap-1 active:scale-95 cursor-pointer"
+                      >
+                        <span>{chip}</span>
+                        <ArrowUpRight className="w-3 h-3 text-slate-400" />
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Key Points */}
                 {item.isDone && item.keyPoints && item.keyPoints.length > 0 && (
@@ -511,6 +667,65 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
             );
           }
 
+          // 5. AGENT ORDER COMPLETE CARD
+          if (item.kind === 'agent_order_complete') {
+            const isBuy = item.intent.side === 'BUY';
+            return (
+              <div key={item.id} className="space-y-2.5 my-3 animate-fadeIn">
+                <div className="flex items-center gap-2 mb-1">
+                  <div className="w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center font-bold shrink-0 shadow-2xs">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  </div>
+                  <span className="text-xs font-black text-slate-900">M-STOCK 주문 접수</span>
+                  <span className="text-[10px] font-bold text-slate-400 ml-auto">{item.timestamp}</span>
+                </div>
+
+                <div className="pl-8">
+                  <div className="bg-slate-900 text-white rounded-2xl p-4 space-y-2.5 shadow-md">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                      <div>
+                        <span className="text-[10px] font-bold text-emerald-400 tracking-wider block">
+                          주문 요청이 접수되었습니다
+                        </span>
+                        <h4 className="text-[15px] font-bold text-white">
+                          {item.intent.companyName} ({item.intent.symbol})
+                        </h4>
+                      </div>
+                      <span
+                        className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded ${
+                          isBuy ? 'bg-red-500/20 text-red-300 border border-red-500/30' : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
+                        }`}
+                      >
+                        {isBuy ? '매수' : '매도'} {item.intent.quantity}주
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 text-[11.5px] text-slate-300">
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">주문 구분</span>
+                        <span className="font-bold text-white">{isBuy ? '매수' : '매도'}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">주문 수량</span>
+                        <span className="font-bold text-white">{item.intent.quantity}주</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">주문 방식</span>
+                        <span className="font-bold text-white">
+                          {item.intent.orderType === 'MARKET' ? '시장가' : `지정가 (${item.intent.limitPrice?.toLocaleString()}원)`}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-800 text-[10px] text-slate-400 text-center font-normal">
+                      프로토타입 화면으로 실제 주문은 실행되지 않습니다.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
           return null;
         })}
       </div>
@@ -520,7 +735,7 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
         <form onSubmit={handleCustomSubmit} className="flex items-center gap-2">
           <input
             type="text"
-            placeholder="이 이벤트에 대해 더 물어보세요..."
+            placeholder="주문 요청 (예: 삼성전자 10주 매수해줘) 또는 질문..."
             value={customInput}
             onChange={(e) => setCustomInput(e.target.value)}
             disabled={isProcessing}
@@ -529,12 +744,23 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
           <button
             type="submit"
             disabled={!customInput.trim() || isProcessing}
-            className="w-9 h-9 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white flex items-center justify-center font-bold transition-all shrink-0"
+            className="w-9 h-9 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white flex items-center justify-center font-bold transition-all shrink-0 cursor-pointer"
           >
             <Send className="w-4 h-4" />
           </button>
         </form>
       </div>
+
+      {/* Trade Confirmation Bottom Sheet Modal */}
+      <TradeConfirmationModal
+        isOpen={isConfirmModalOpen}
+        intent={activeModalIntent}
+        onConfirm={handleOrderConfirmed}
+        onCancel={() => {
+          setIsConfirmModalOpen(false);
+          setActiveModalIntent(null);
+        }}
+      />
     </div>
   );
 };
