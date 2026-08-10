@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" fill="none">
+  <path d="M20 20h30v30H20z" fill="#ED1C24"/>
+  <path d="M55 20h25v25L55 20z" fill="#ED1C24"/>
+  <text x="90" y="70" font-family="'Arial Black', Arial, sans-serif" font-weight="900" font-size="60" fill="#111827">AMD</text>
+</svg>

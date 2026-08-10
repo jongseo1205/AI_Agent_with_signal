@@ -1,0 +1,6 @@
+{
+  "name": "Investment Intelligence",
+  "description": "시장의 투자 이벤트를 탐지하고 AI가 분석해주는 금융 정보 서비스",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
