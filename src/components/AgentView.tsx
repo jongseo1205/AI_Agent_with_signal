@@ -430,8 +430,11 @@ export const AgentView: React.FC<AgentViewProps> = ({ event }) => {
 
                 {/* Source Line & Citation */}
                 {item.isDone && (
-                  <div className="pl-8 pt-1 text-[10px] text-slate-400 font-medium animate-fadeIn">
-                    {item.event.detail.section4Source}
+                  <div className="pl-8 pt-1 text-[10px] text-slate-400 font-medium animate-fadeIn space-y-0.5">
+                    <div>{item.event.detail.section4Source}</div>
+                    <div className="text-[10.5px] text-slate-400 font-normal">
+                      AI 및 데이터 분석 기술을 활용한 정보로, 투자 판단을 위한 참고자료입니다.
+                    </div>
                   </div>
                 )}
 
